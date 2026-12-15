@@ -1,0 +1,1700 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BookmarkPlus, CheckCircle2, ExternalLink, FileText, RotateCcw, ThumbsDown, ThumbsUp, Trash2, Video } from "lucide-react";
+
+import {
+  API_BASE,
+  apiFetch,
+  MediaIngestionCapabilityResponse,
+  MediaIngestionJob,
+  OwnershipDisclosureCreate,
+  ResearchDiscoveryObservation,
+  SourceEvidenceDetail,
+  SourceEvidenceSummary,
+  SourceFeedbackRecord,
+  SourceRecord,
+  SubjectAliasRecord,
+  YouTubeChannelPreview,
+  YouTubeChannelVideo,
+} from "@/lib/api";
+import { normalizeSourceOrigin } from "@/lib/sourceOrigin";
+import DeferredDisclosure from "@/components/DeferredDisclosure";
+import HintMarker from "@/components/HintMarker";
+import NewsIntakePanel from "@/components/NewsIntakePanel";
+import PageHeader from "@/components/PageHeader";
+import { useWorkspaceReads } from "@/lib/workspace-reads";
+import { WorkspaceRead } from "@/components/WorkspaceState";
+import { evidenceProcessingTone as processingTone } from "@/lib/evidence-state";
+import { formatWhen } from "@/lib/dates";
+import { reliabilityDetail, reliabilityLabel } from "@/lib/source-reliability";
+
+type NoteForm = {
+  title: string;
+  content: string;
+  sourceId: string;
+  noteType: NoteType;
+  url: string;
+};
+
+type NoteType = "user_note" | "research_note" | "manual_transcript" | "video_notes" | "cagr_test";
+type WorkspaceTab = "review" | "news" | "capture" | "feedback" | "diagnostics";
+
+const noteTypeOptions: Array<{ value: NoteType; label: string }> = [
+  { value: "user_note", label: "Research note" },
+  { value: "manual_transcript", label: "Manual transcript" },
+  { value: "video_notes", label: "Video notes" },
+  { value: "cagr_test", label: "CAGR test" },
+  { value: "research_note", label: "Research memo" },
+];
+
+type DisclosureForm = {
+  sourceName: string;
+  sourceType: "filing" | "ownership_tracker";
+  sourceItemType:
+    | "insider_disclosure"
+    | "ownership_disclosure"
+    | "institutional_flow"
+    | "congressional_trade_disclosure";
+  ticker: string;
+  issuer: string;
+  actorName: string;
+  actorType: string;
+  transactionType: string;
+  transactionValue: string;
+  transactionDate: string;
+  disclosureDate: string;
+  url: string;
+  summary: string;
+};
+
+const emptyDisclosureForm: DisclosureForm = {
+  sourceName: "",
+  sourceType: "ownership_tracker",
+  sourceItemType: "ownership_disclosure",
+  ticker: "",
+  issuer: "",
+  actorName: "",
+  actorType: "",
+  transactionType: "",
+  transactionValue: "",
+  transactionDate: "",
+  disclosureDate: "",
+  url: "",
+  summary: "",
+};
+
+
+/** What Prophet's own trust in a source rests on, in the card's words. */
+export function learnedTrustLabel(basis: string | null | undefined): string {
+  if (basis === "outcome_record") return "trusted by Prophet on its outcome record";
+  if (basis === "official_source") return "trusted by Prophet as an official source";
+  if (basis === "document_review") return "trusted by Prophet from a review of its documents";
+  return "trusted by Prophet";
+}
+
+export default function SourcesWorkspace() {
+  const [sources, setSources] = useState<SourceRecord[]>([]);
+  const [recentEvidence, setRecentEvidence] = useState<SourceEvidenceSummary[]>([]);
+  const [discoveries, setDiscoveries] = useState<ResearchDiscoveryObservation[]>([]);
+  const [feedback, setFeedback] = useState<SourceFeedbackRecord[]>([]);
+  const [notes, setNotes] = useState<SourceEvidenceSummary[]>([]);
+  const [aliases, setAliases] = useState<SubjectAliasRecord[]>([]);
+  const [mediaCapabilities, setMediaCapabilities] = useState<MediaIngestionCapabilityResponse | null>(null);
+  const [mediaUrl, setMediaUrl] = useState("");
+  const [mediaTitle, setMediaTitle] = useState("");
+  const [mediaSourceId, setMediaSourceId] = useState("");
+  const [mediaJob, setMediaJob] = useState<MediaIngestionJob | null>(null);
+  const [channelSourceId, setChannelSourceId] = useState("");
+  const [channelPreview, setChannelPreview] = useState<YouTubeChannelPreview | null>(null);
+  const [channelLoading, setChannelLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [form, setForm] = useState({
+    name: "",
+    source_type: "analyst",
+    url: "",
+    description: "",
+    is_trusted: true,
+  });
+  const [noteForm, setNoteForm] = useState<NoteForm>({
+    title: "",
+    content: "",
+    sourceId: "",
+    noteType: "user_note",
+    url: "",
+  });
+  const [disclosureForm, setDisclosureForm] = useState<DisclosureForm>(emptyDisclosureForm);
+  const [feedbackNotes, setFeedbackNotes] = useState<Record<string, string>>({});
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceTab>("review");
+
+  const trustedSources = useMemo(() => sources.filter((source) => source.is_trusted), [sources]);
+  const operatorTrustedSources = useMemo(
+    () => trustedSources.filter((source) => source.trust_origin === "operator"),
+    [trustedSources],
+  );
+  const learnedTrustedSources = useMemo(
+    () => trustedSources.filter((source) => source.trust_origin !== "operator"),
+    [trustedSources],
+  );
+  const discoveredSources = useMemo(() => sources.filter((source) => !source.is_trusted), [sources]);
+  const youtubeChannelSources = useMemo(
+    () => sources.filter((source) => source.source_type === "youtube" && source.url),
+    [sources],
+  );
+
+  const { read, status } = useWorkspaceReads<"sources" | "evidence" | "discovery" | "feedback" | "notes" | "aliases" | "media">();
+  const loadWorkspace = useCallback(async (replace = true) => {
+    const requests = [];
+    if (activeWorkspace === "review" || activeWorkspace === "capture") {
+      requests.push(read<SourceRecord[]>("sources", "/sources", (data) => {
+        setSources(data);
+        setChannelSourceId((current) => {
+          if (data.some((source) => source.id === current && source.source_type === "youtube" && source.url)) return current;
+          return (data.find((source) => source.source_type === "youtube" && source.is_trusted && source.url)
+            ?? data.find((source) => source.source_type === "youtube" && source.url))?.id ?? "";
+        });
+        setNoteForm((current) => {
+          if (current.sourceId || data.length === 0) return current;
+          return { ...current, sourceId: (data.find((source) => source.is_trusted) ?? data[0]).id };
+        });
+      }, replace));
+    }
+    if (activeWorkspace === "review") {
+      requests.push(read<ResearchDiscoveryObservation[]>("discovery", "/sources/discoveries?limit=40&exclude_provider=publisher_feed", setDiscoveries, replace));
+    } else if (activeWorkspace === "capture") {
+      requests.push(read<MediaIngestionCapabilityResponse>("media", "/sources/youtube/capabilities", setMediaCapabilities, replace));
+    } else if (activeWorkspace === "feedback") {
+      requests.push(
+        read<SourceEvidenceSummary[]>("evidence", "/sources/recent-evidence?limit=80&used_only=true", setRecentEvidence, replace),
+        read<SourceFeedbackRecord[]>("feedback", "/sources/feedback?limit=80", setFeedback, replace),
+        read<SourceEvidenceSummary[]>("notes", "/sources/notes?limit=30", setNotes, replace),
+      );
+    } else if (activeWorkspace === "diagnostics") {
+      requests.push(read<SubjectAliasRecord[]>("aliases", "/graph/aliases?limit=80", setAliases, replace));
+    }
+    await Promise.all(requests);
+  }, [activeWorkspace, read]);
+
+  useEffect(() => {
+    if (activeWorkspace === "news") return;
+    void loadWorkspace();
+    const interval = window.setInterval(() => {
+      if (!document.hidden) void loadWorkspace(false);
+    }, 20000);
+    return () => window.clearInterval(interval);
+  }, [activeWorkspace, loadWorkspace]);
+  const retry = () => void loadWorkspace();
+
+  useEffect(() => {
+    if (!mediaJob || !["queued", "running"].includes(mediaJob.status)) return;
+    const interval = window.setInterval(() => {
+      void apiFetch<MediaIngestionJob>(`/sources/youtube/ingest-jobs/${mediaJob.job_id}`)
+        .then((job) => {
+          setMediaJob(job);
+          if (job.status === "completed") {
+            if (job.result?.ok) {
+              setMediaUrl("");
+              setMediaTitle("");
+              if (job.result.video_id) {
+                setChannelPreview((current) => current ? {
+                  ...current,
+                  videos: current.videos.map((video) => video.video_id === job.result?.video_id
+                    ? { ...video, already_ingested: true, evidence_id: job.result?.evidence_id ?? video.evidence_id }
+                    : video),
+                } : current);
+              }
+              setError(null);
+              void loadWorkspace();
+            } else {
+              setError(job.result?.error || "Prophet could not read anything from this video.");
+            }
+          } else if (job.status === "error") {
+            setError(job.error || "Adding the video failed.");
+          }
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : "Could not check on the video.");
+        });
+    }, 1200);
+    return () => window.clearInterval(interval);
+  }, [mediaJob, loadWorkspace]);
+
+  async function createSource(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const response = await fetch(`${API_BASE}/sources`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...form,
+          url: form.url || null,
+          description: form.description || null,
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      setForm({
+        name: "",
+        source_type: "analyst",
+        url: "",
+        description: "",
+        is_trusted: true,
+      });
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to create source.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function startMediaIngestion(e: React.FormEvent) {
+    e.preventDefault();
+    if (!mediaUrl.trim() || (mediaJob && ["queued", "running"].includes(mediaJob.status))) return;
+    await queueMediaIngestion({
+      url: mediaUrl.trim(),
+      title: mediaTitle.trim() || null,
+      sourceId: mediaSourceId || null,
+    });
+  }
+
+  async function queueMediaIngestion({
+    url,
+    title,
+    sourceId,
+  }: {
+    url: string;
+    title: string | null;
+    sourceId: string | null;
+  }) {
+    setError(null);
+    try {
+      const job = await apiFetch<MediaIngestionJob>("/sources/youtube/ingest-jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          title,
+          source_id: sourceId,
+        }),
+      });
+      setMediaJob(job);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start adding the video.");
+    }
+  }
+
+  async function loadChannelPreview() {
+    if (!channelSourceId) return;
+    setChannelLoading(true);
+    setError(null);
+    try {
+      const result = await apiFetch<YouTubeChannelPreview>(
+        `/sources/youtube/channels/${channelSourceId}/videos?limit=12`,
+      );
+      setChannelPreview(result);
+    } catch (err) {
+      setChannelPreview(null);
+      setError(err instanceof Error ? err.message : "Unable to review channel videos.");
+    } finally {
+      setChannelLoading(false);
+    }
+  }
+
+  async function ingestChannelVideo(video: YouTubeChannelVideo) {
+    if (!channelSourceId || video.already_ingested) return;
+    await queueMediaIngestion({
+      url: video.url,
+      title: video.title,
+      sourceId: channelSourceId,
+    });
+  }
+
+  async function cancelMediaIngestion() {
+    if (!mediaJob || !["queued", "running"].includes(mediaJob.status)) return;
+    try {
+      await apiFetch(`/sources/youtube/ingest-jobs/${mediaJob.job_id}/cancel`, { method: "POST" });
+      setMediaJob((current) => (current ? { ...current, status: "cancelled" } : current));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not stop adding the video.");
+    }
+  }
+
+  async function toggleTrusted(source: SourceRecord) {
+    try {
+      const response = await fetch(`${API_BASE}/sources/${source.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_trusted: !source.is_trusted }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to update source.");
+    }
+  }
+
+  async function flagEvidence(evidenceId: string, rating: "useful" | "not_useful") {
+    try {
+      const response = await fetch(`${API_BASE}/sources/feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          evidence_id: evidenceId,
+          rating,
+          note: feedbackNotes[evidenceId]?.trim() || null,
+          context: "source_workspace",
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      setFeedbackNotes((current) => ({ ...current, [evidenceId]: "" }));
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to flag evidence.");
+    }
+  }
+
+  async function clearFeedback(evidenceId: string) {
+    try {
+      const response = await fetch(`${API_BASE}/sources/feedback/${evidenceId}`, { method: "DELETE" });
+      if (!response.ok) throw new Error(await response.text());
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to clear feedback.");
+    }
+  }
+
+  async function approveAlias(aliasId: string) {
+    try {
+      const response = await fetch(`${API_BASE}/graph/aliases/${aliasId}/approve`, { method: "POST" });
+      if (!response.ok) throw new Error(await response.text());
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to approve alias.");
+    }
+  }
+
+  async function removeAlias(aliasId: string) {
+    if (!window.confirm("Remove this subject alias?")) return;
+    try {
+      const response = await fetch(`${API_BASE}/graph/aliases/${aliasId}`, { method: "DELETE" });
+      if (!response.ok) throw new Error(await response.text());
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to remove alias.");
+    }
+  }
+
+  async function createNote(e: React.FormEvent) {
+    e.preventDefault();
+    if (!noteForm.content.trim()) return;
+    setSaving(true);
+    setError(null);
+    const isVideoNote = noteForm.noteType === "manual_transcript" || noteForm.noteType === "video_notes";
+    const noteUrl = noteForm.url.trim();
+    try {
+      const response = await fetch(`${API_BASE}/ingestion/notes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: noteForm.title.trim() || noteForm.content.trim().slice(0, 80),
+          source_id: noteForm.sourceId || null,
+          source_item_type: noteForm.noteType,
+          url: noteUrl || null,
+          metadata_json: {
+            ...compactRecord({
+              content_type: "text/plain",
+              note_type: noteForm.noteType,
+              origin: "source_workspace",
+              media_source_type: isVideoNote ? "youtube" : null,
+              video_url: isVideoNote ? noteUrl : null,
+              ingest_mode:
+                noteForm.noteType === "manual_transcript"
+                  ? "manual_transcript"
+                  : noteForm.noteType === "video_notes"
+                  ? "manual_video_notes"
+                  : null,
+            }),
+          },
+          content: noteForm.content,
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      setNoteForm((current) => ({ ...current, title: "", content: "", noteType: "user_note", url: "" }));
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to save note.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function createDisclosure(e: React.FormEvent) {
+    e.preventDefault();
+    if (!disclosureForm.sourceName.trim()) return;
+    setSaving(true);
+    setError(null);
+    const transactionTime = toIsoOrNull(disclosureForm.transactionDate);
+    const disclosureTime = toIsoOrNull(disclosureForm.disclosureDate);
+    const metadata = compactRecord({
+      ticker: disclosureForm.ticker.trim().toUpperCase(),
+      issuer: disclosureForm.issuer.trim(),
+      actor_name: disclosureForm.actorName.trim(),
+      actor_type: disclosureForm.actorType.trim(),
+      transaction_type: disclosureForm.transactionType.trim(),
+      transaction_value: disclosureForm.transactionValue.trim(),
+      transaction_date: transactionTime,
+      disclosure_date: disclosureTime,
+      source_url: disclosureForm.url.trim(),
+      origin: "source_workspace",
+    });
+    const payload: OwnershipDisclosureCreate = {
+      source_name: disclosureForm.sourceName.trim(),
+      source_type: disclosureForm.sourceType,
+      source_item_type: disclosureForm.sourceItemType,
+      url: disclosureForm.url.trim() || null,
+      metadata,
+      summary: disclosureForm.summary.trim() || null,
+      event_time: transactionTime,
+      public_time: disclosureTime,
+      eligible_action_time: disclosureTime,
+    };
+    try {
+      await apiFetch<SourceEvidenceDetail>("/sources/ownership-disclosures", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      setDisclosureForm(emptyDisclosureForm);
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to save disclosure.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function prefillCagrNote() {
+    setNoteForm((current) => ({
+      ...current,
+      title: "25.9% CAGR test",
+      content: current.content || "25.9% CAGR test",
+      noteType: "cagr_test",
+    }));
+  }
+
+  function prefillManualTranscript() {
+    const youtubeSource =
+      sources.find((source) => source.source_type === "youtube" && source.is_trusted) ??
+      sources.find((source) => source.source_type === "youtube") ??
+      sources.find((source) => source.is_trusted) ??
+      sources[0];
+    setNoteForm((current) => ({
+      ...current,
+      title: current.title || "Manual YouTube transcript",
+      noteType: "manual_transcript",
+      sourceId: youtubeSource?.id ?? current.sourceId,
+    }));
+  }
+
+  return (
+    <main className="workspace-frame py-8">
+      <div className="mb-6 space-y-4">
+        <PageHeader
+          eyebrow="Research library"
+          title="Sources"
+          description="Review sources, check publisher feeds, and add evidence."
+        />
+      </div>
+
+      {error ? (
+        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/20 dark:text-red-300">
+          {error}
+        </div>
+      ) : null}
+
+      <div className="mb-6 flex gap-x-6 overflow-x-auto border-b border-line" role="group" aria-label="Sources views">
+        <WorkspaceTabButton
+          active={activeWorkspace === "review"}
+          label="Sources"
+          count={status.sources?.ready ? sources.length : null}
+          onClick={() => setActiveWorkspace("review")}
+        />
+        <WorkspaceTabButton active={activeWorkspace === "news"} label="News feeds" count={null} onClick={() => setActiveWorkspace("news")} />
+        <WorkspaceTabButton
+          active={activeWorkspace === "capture"}
+          label="Add a source"
+          count={null}
+          onClick={() => setActiveWorkspace("capture")}
+        />
+        <WorkspaceTabButton
+          active={activeWorkspace === "feedback"}
+          label="Feedback"
+          count={status.feedback?.ready && status.notes?.ready ? feedback.length + notes.length : null}
+          onClick={() => setActiveWorkspace("feedback")}
+        />
+        {aliases.length > 0 || activeWorkspace === "diagnostics" ? (
+          <WorkspaceTabButton
+            active={activeWorkspace === "diagnostics"}
+            label="Diagnostics"
+            count={status.aliases?.ready ? aliases.length : null}
+            onClick={() => setActiveWorkspace("diagnostics")}
+          />
+        ) : null}
+      </div>
+
+      {activeWorkspace === "review" ? (
+        <section className="space-y-6">
+          <WorkspaceRead name="source library" state={status.sources} retry={retry}>
+          <SourceSection
+            title="Trusted by you"
+            subtitle="Prophet keeps your choice. It still measures how reliable each source is and suggests a review when later evidence disagrees."
+            pageSize={null}
+            sources={operatorTrustedSources}
+            empty="No trusted sources yet."
+            onToggleTrusted={toggleTrusted}
+          />
+          {learnedTrustedSources.length > 0 ? (
+            <SourceSection
+              title="Trusted by Prophet"
+              subtitle="Each says what Prophet's trust rests on: an outcome record (its claims checked against what happened later), being an official site or filing, or Prophet's review of its documents. Outcomes can change it later; Prophet never changes your own choices."
+              sources={learnedTrustedSources}
+              empty="Prophet has not trusted any sources yet."
+              onToggleTrusted={toggleTrusted}
+            />
+          ) : null}
+          <SourceSection
+            title="Not trusted yet"
+            subtitle="Sources Prophet found through research and email, and the ones you added."
+            sources={discoveredSources}
+            empty="No other sources yet."
+            onToggleTrusted={toggleTrusted}
+          />
+          </WorkspaceRead>
+          <WorkspaceRead name="discovery observations" state={status.discovery} retry={retry}>
+            <DiscoveryObservationPanel discoveries={discoveries} />
+          </WorkspaceRead>
+        </section>
+      ) : activeWorkspace === "news" ? <NewsIntakePanel /> : activeWorkspace === "capture" ? (
+        <div className="grid gap-6 xl:grid-cols-2">
+          <div className="space-y-4">
+            <AddSourcePanel
+              form={form}
+              setForm={setForm}
+              saving={saving}
+              onSubmit={createSource}
+            />
+            <MediaCapabilityPanel
+                readingStatus={
+                  <WorkspaceRead name="video reading status" state={status.media} retry={retry} inline>
+                    <VideoReadingStatus capabilities={mediaCapabilities} />
+                  </WorkspaceRead>
+                }
+                mediaUrl={mediaUrl}
+                mediaTitle={mediaTitle}
+                mediaSourceId={mediaSourceId}
+                mediaJob={mediaJob}
+                channelSources={youtubeChannelSources}
+                channelSourceId={channelSourceId}
+                channelPreview={channelPreview}
+                channelLoading={channelLoading}
+                onMediaUrlChange={setMediaUrl}
+                onMediaTitleChange={setMediaTitle}
+                onMediaSourceChange={setMediaSourceId}
+                onChannelSourceChange={(value) => {
+                  setChannelSourceId(value);
+                  setChannelPreview(null);
+                }}
+                onLoadChannel={() => void loadChannelPreview()}
+                onIngestChannelVideo={(video) => void ingestChannelVideo(video)}
+                onSubmit={startMediaIngestion}
+                onCancel={() => void cancelMediaIngestion()}
+                onManualTranscript={prefillManualTranscript}
+              />
+          </div>
+          <div className="space-y-4">
+            <AddDisclosurePanel
+              form={disclosureForm}
+              setForm={setDisclosureForm}
+              saving={saving}
+              onSubmit={createDisclosure}
+            />
+            <WorkspaceRead name="note sources" state={status.sources} retry={retry}>
+              <AddNotePanel
+                sources={sources}
+                form={noteForm}
+                setForm={setNoteForm}
+                saving={saving}
+                onSubmit={createNote}
+                onCagrTest={prefillCagrNote}
+              />
+            </WorkspaceRead>
+          </div>
+        </div>
+      ) : activeWorkspace === "feedback" ? (
+        <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
+          <WorkspaceRead name="recent evidence" state={status.evidence} retry={retry}>
+            <RecentEvidence
+              evidence={recentEvidence}
+              feedbackNotes={feedbackNotes}
+              setFeedbackNotes={setFeedbackNotes}
+              onFlag={flagEvidence}
+            />
+          </WorkspaceRead>
+          <aside className="space-y-4 xl:sticky xl:top-[calc(var(--app-header-height)+1rem)] xl:self-start">
+            <WorkspaceRead name="flagged evidence" state={status.feedback} retry={retry}>
+              <FlaggedPanel feedback={feedback} onClear={clearFeedback} />
+            </WorkspaceRead>
+            <WorkspaceRead name="notes" state={status.notes} retry={retry}>
+              <NotesPanel notes={notes} />
+            </WorkspaceRead>
+          </aside>
+        </div>
+      ) : (
+        <section className="space-y-6">
+          <WorkspaceRead name="subject aliases" state={status.aliases} retry={retry}>
+            <SubjectAliasPanel aliases={aliases} onApprove={approveAlias} onRemove={removeAlias} />
+          </WorkspaceRead>
+        </section>
+      )}
+    </main>
+  );
+}
+
+function WorkspaceTabButton({
+  active,
+  label,
+  count,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  count: number | null;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className="workspace-tab"
+    >
+      <span>{label}</span>
+      {count !== null ? (
+        <span className="tabular-nums text-muted">
+          {count}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
+function AddDisclosurePanel({
+  form,
+  setForm,
+  saving,
+  onSubmit,
+}: {
+  form: DisclosureForm;
+  setForm: React.Dispatch<React.SetStateAction<DisclosureForm>>;
+  saving: boolean;
+  onSubmit: (e: React.FormEvent) => Promise<void>;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="rounded-lg border border-orange-200 bg-white p-4 dark:border-orange-900 dark:bg-slate-950">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-bold text-muted">Add disclosure signal</h2>
+            <HintMarker label="Disclosure signal">
+              <p>
+                A dated ownership, insider, political, institutional or regulatory filing that can move a stock. Prophet keeps the filing date and the event date apart, so a late filing does not look timely.
+              </p>
+            </HintMarker>
+          </div>
+        </div>
+        <div className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-orange-200 text-orange-600 dark:border-orange-900 dark:text-orange-300">
+          <FileText className="h-4 w-4" />
+        </div>
+      </div>
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        <select
+          value={form.sourceType}
+          onChange={(e) => setForm((current) => ({ ...current, sourceType: e.target.value as DisclosureForm["sourceType"] }))}
+          className={inputClass}
+          title="Where the disclosure came from."
+        >
+          <option value="ownership_tracker">Ownership tracker</option>
+          <option value="filing">Filing</option>
+        </select>
+        <select
+          value={form.sourceItemType}
+          onChange={(e) => setForm((current) => ({ ...current, sourceItemType: e.target.value as DisclosureForm["sourceItemType"] }))}
+          className={inputClass}
+          title="What kind of document this is. It decides how Prophet records where the document came from and learns about its source. It does not decide the view."
+        >
+          <option value="ownership_disclosure">Ownership</option>
+          <option value="insider_disclosure">Insider</option>
+          <option value="institutional_flow">Institutional flow</option>
+          <option value="congressional_trade_disclosure">Congressional trade</option>
+        </select>
+        <input value={form.sourceName} onChange={(e) => setForm((current) => ({ ...current, sourceName: e.target.value }))} placeholder="Source name" className={`${inputClass} sm:col-span-2`} title="Example: SEC Form 4, Quiver Quant, Capitol Trades, fund filing." />
+        <input value={form.ticker} onChange={(e) => setForm((current) => ({ ...current, ticker: e.target.value }))} placeholder="Ticker" className={inputClass} title="The traded or affected ticker, when known." />
+        <input value={form.issuer} onChange={(e) => setForm((current) => ({ ...current, issuer: e.target.value }))} placeholder="Issuer" className={inputClass} title="The company or security issuer named in the disclosure." />
+        <input value={form.actorName} onChange={(e) => setForm((current) => ({ ...current, actorName: e.target.value }))} placeholder="Actor" className={inputClass} title="The insider, politician, fund, or institution connected to the disclosure." />
+        <input value={form.actorType} onChange={(e) => setForm((current) => ({ ...current, actorType: e.target.value }))} placeholder="Actor type" className={inputClass} title="Example: insider, director, fund, senator, institution." />
+        <input value={form.transactionType} onChange={(e) => setForm((current) => ({ ...current, transactionType: e.target.value }))} placeholder="Transaction" className={inputClass} title="Example: buy, sell, option exercise, new position, increased stake." />
+        <input value={form.transactionValue} onChange={(e) => setForm((current) => ({ ...current, transactionValue: e.target.value }))} placeholder="$ value or range" className={inputClass} title="Use the disclosed dollar value, share count, or range. Ranges are preserved as text." />
+        <label className="space-y-1 text-xs font-semibold text-muted">
+          Trade date
+          <input type="datetime-local" value={form.transactionDate} onChange={(e) => setForm((current) => ({ ...current, transactionDate: e.target.value }))} className={inputClass} title="When the trade or ownership event happened." />
+        </label>
+        <label className="space-y-1 text-xs font-semibold text-muted">
+          Disclosure date
+          <input type="datetime-local" value={form.disclosureDate} onChange={(e) => setForm((current) => ({ ...current, disclosureDate: e.target.value }))} className={inputClass} title="When the market could reasonably know about it." />
+        </label>
+        <input value={form.url} onChange={(e) => setForm((current) => ({ ...current, url: e.target.value }))} placeholder="Filing or tracker URL" className={`${inputClass} sm:col-span-2`} title="Source URL used for citation and recheck." />
+        <textarea value={form.summary} onChange={(e) => setForm((current) => ({ ...current, summary: e.target.value }))} rows={3} placeholder="Summary" className={`${inputClass} sm:col-span-2`} title="What happened and why it might matter to the setup." />
+      </div>
+      <button disabled={saving || !form.sourceName.trim()} className="mt-3 w-full rounded-lg bg-orange-600 px-4 py-3 text-sm font-medium text-white disabled:opacity-50">
+        {saving ? "Saving..." : "Save disclosure"}
+      </button>
+    </form>
+  );
+}
+
+// Long lists open on their first rows; search and "Show more" reach the rest.
+const SOURCE_PAGE = 10;
+
+/** One line per source; search and "show more" keep every source reachable. */
+function SourceSection({
+  title,
+  subtitle,
+  sources,
+  empty,
+  onToggleTrusted,
+  pageSize = SOURCE_PAGE,
+}: {
+  title: string;
+  subtitle: string;
+  sources: SourceRecord[];
+  empty: string;
+  onToggleTrusted: (source: SourceRecord) => Promise<void>;
+  /** Rows shown before "Show more"; null shows every source. */
+  pageSize?: number | null;
+}) {
+  const page = pageSize ?? Math.max(sources.length, 1);
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(page);
+  const term = query.trim().toLocaleLowerCase();
+  const matches = term
+    ? sources.filter((source) => `${source.name} ${source.source_type} ${source.url ?? ""}`.toLocaleLowerCase().includes(term))
+    : sources;
+  const visibleSources = matches.slice(0, limit);
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 className="text-sm font-semibold">{title} <span className="font-normal text-muted">({sources.length})</span></h2>
+          <p className="mt-1 text-sm text-muted">{subtitle}</p>
+        </div>
+        {sources.length > page ? (
+          <input type="search" value={query} onChange={(event) => { setQuery(event.target.value); setLimit(page); }}
+            aria-label={`Search ${title.toLocaleLowerCase()}`} placeholder="Search by name or type" className="workspace-control w-full sm:w-64" />
+        ) : null}
+      </div>
+      {sources.length === 0 ? (
+        <div className="border border-dashed border-line bg-panel p-5 text-sm text-muted">{empty}</div>
+      ) : matches.length === 0 ? (
+        <p className="text-sm text-muted">No sources match this search.</p>
+      ) : (
+        <ul className="divide-y divide-line border border-line bg-panel">
+          {visibleSources.map((source) => {
+            const origin = normalizeSourceOrigin(source.origin);
+            return (
+            <li key={source.id} className="min-w-0 px-4 py-3">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+                    <span className="truncate font-semibold" title={source.name}>{source.name}</span>
+                    <span className="text-xs text-muted first-letter:uppercase">{source.source_type.replaceAll("_", " ")}</span>
+                    <span className="text-xs text-muted">· {source.evidence_count} {source.evidence_count === 1 ? "document" : "documents"}</span>
+                    <span className="text-xs text-muted">· reliability {reliabilityLabel(source.trust_profile)}</span>
+                    {source.trust_origin === "learned" ? <span className="text-xs text-muted">· {source.is_trusted ? learnedTrustLabel(source.trust_basis) : "assessed by Prophet"}</span> : null}
+                  </p>
+                  {source.trust_review_status === "change_recommended" ? (
+                    <p className="mt-1 text-sm text-caution">
+                      Review suggested: {source.trust_review_reason || "Prophet's assessment now differs from your choice."} Your setting was not changed.
+                    </p>
+                  ) : null}
+                </div>
+                <button
+                  onClick={() => void onToggleTrusted(source)}
+                  className="workspace-control shrink-0"
+                >
+                  {source.is_trusted ? "Untrust" : "Trust"}
+                </button>
+              </div>
+              <DeferredDisclosure className="mt-1" title={<span className="text-xs text-muted">Details</span>}>
+                <div className="space-y-2 text-sm">
+                  <p className="flex flex-wrap gap-2">
+                    <StatusPill tone={source.trust_origin === "operator" ? "info" : "neutral"}>
+                      {source.trust_origin === "operator" ? "your choice" : source.trust_origin === "learned" ? "Prophet's assessment" : "not assessed"}
+                    </StatusPill>
+                    <OriginPill kind={origin.origin_kind}>{origin.origin_label}</OriginPill>
+                  </p>
+                  {source.trust_origin === "learned" && source.is_trusted && source.trust_basis_note ? <p className="text-muted">Why Prophet trusts it: {source.trust_basis_note}</p> : null}
+                  {source.description && source.description !== source.trust_basis_note ? <p className="text-muted">{source.description}</p> : null}
+                  {origin.origin_detail ? <p className="text-xs text-muted">Origin: {origin.origin_detail}</p> : null}
+                  {source.url ? (
+                    <a href={source.url} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1 truncate text-action">
+                      <span className="truncate">{source.url}</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                    </a>
+                  ) : null}
+              <SourceScoreSummary source={source} />
+              <details className="mt-3 border border-line bg-panel-muted px-3 py-2 text-sm text-muted">
+                <summary className="cursor-pointer select-none text-xs font-bold text-muted">
+                  Score details
+                </summary>
+                <div className="mt-3 grid gap-3 md:grid-cols-2">
+                  <SourceMetric title="Trust profile">
+                    <div>Reliability: {reliabilityDetail(source.trust_profile)}</div>
+                    <div>Noise: {source.trust_profile?.noise_ratio?.replaceAll("_", " ") ?? "not scored yet"}</div>
+                    <div>Trajectory: {source.trust_profile?.trust_trajectory?.replaceAll("_", " ") ?? "not scored yet"}</div>
+                  </SourceMetric>
+                  <SourceMetric title="Value profile">
+                    <div>Idea value: {source.value_profile?.idea_generation_value?.replaceAll("_", " ") ?? "not scored yet"}</div>
+                    <div>Timing value: {source.value_profile?.timing_value?.replaceAll("_", " ") ?? "not scored yet"}</div>
+                    <div>Portfolio relevance: {source.value_profile?.portfolio_relevance_value?.replaceAll("_", " ") ?? "not scored yet"}</div>
+                  </SourceMetric>
+                </div>
+                {source.performance_history.length > 0 ? (
+                  <div className="mt-3 rounded-lg border border-slate-100 bg-white/70 px-3 py-3 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                    <div className="text-xs font-bold text-muted">Outcome history</div>
+                    {source.performance_history.slice(0, 1).map((history) => (
+                      <div key={history.id} className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+                        <span>{history.total_claims} assessed claims</span>
+                        <span>{Math.round(history.accuracy_rate * 100)}% accuracy</span>
+                        <span>{Math.round(history.timing_score * 100)}% timing</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {source.claim_queue.total > 0 ? (
+                  <div className="mt-3 border-t border-line pt-3 text-sm text-slate-600 dark:text-slate-300">
+                    <div className="text-xs font-bold text-muted">Claims being checked</div>
+                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+                      <span>{source.claim_queue.total} tracked</span>
+                      <span>{source.claim_queue.assessed} assessed</span>
+                      <span>{source.claim_queue.pending} pending</span>
+                      {source.claim_queue.deferred > 0 ? <span>{source.claim_queue.deferred} waiting for retry</span> : null}
+                    </div>
+                    <p className="mt-2 text-xs text-muted">
+                      Pending claims are tested against later evidence. Inconclusive reviews wait for new evidence instead of being repeatedly rescored.
+                    </p>
+                    {source.claim_queue.last_assessment_at ? (
+                      <p className="mt-1 text-xs text-muted">
+                        Last completed assessment {formatDate(source.claim_queue.last_assessment_at)}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </details>
+                </div>
+              </DeferredDisclosure>
+            </li>
+            );
+          })}
+        </ul>
+      )}
+      {matches.length > visibleSources.length ? (
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <span className="text-muted">Showing {visibleSources.length} of {matches.length}</span>
+          <button type="button" className="text-action underline" onClick={() => setLimit((value) => value + page)}>Show {Math.min(page, matches.length - visibleSources.length)} more</button>
+          <button type="button" className="text-action underline" onClick={() => setLimit(matches.length)}>Show all</button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function DiscoveryObservationPanel({ discoveries }: { discoveries: ResearchDiscoveryObservation[] }) {
+  return (
+    <section className="space-y-3">
+      <div>
+        <h2 className="text-sm font-semibold">Found by recent research</h2>
+        <p className="mt-1 max-w-3xl text-sm text-muted">
+          Prophet keeps each search result with its date. A search snippet cannot support a view until Prophet has read the page it came from.
+        </p>
+      </div>
+      {discoveries.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-line bg-panel p-5 text-sm text-muted">
+          Research has not found any pages yet.
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-line bg-panel">
+          {discoveries.slice(0, 12).map((item) => (
+            <article
+              key={item.id}
+              className="grid gap-2 border-b border-slate-100 px-4 py-3 last:border-b-0 dark:border-slate-800 lg:grid-cols-[minmax(0,1fr)_auto]"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={item.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="truncate text-sm font-semibold text-action-strong"
+                  >
+                    {item.result_title}
+                  </a>
+                  <StatusPill
+                    tone={
+                      item.outcome === "ingested_evidence"
+                        ? "good"
+                        : item.outcome === "fetch_failed"
+                          ? "warning"
+                          : "neutral"
+                    }
+                  >
+                    {item.outcome.replaceAll("_", " ")}
+                  </StatusPill>
+                  <StatusPill>{item.provider}</StatusPill>
+                  <StatusPill>{item.content_kind.replaceAll("_", " ")}</StatusPill>
+                </div>
+                {item.snippet ? (
+                  <p className="mt-2 line-clamp-2 text-sm text-muted">
+                    {item.snippet}
+                  </p>
+                ) : null}
+                <p className="mt-2 text-xs text-muted">
+                  Query: {item.effective_query}
+                  {item.subject_name ? ` · ${item.subject_name}` : ""}
+                </p>
+              </div>
+              <time
+                className="text-xs text-muted"
+                dateTime={item.observed_at}
+              >
+                {formatDate(item.observed_at)}
+              </time>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SourceScoreSummary({ source }: { source: SourceRecord }) {
+  const relevance = source.value_profile?.portfolio_relevance_value?.replaceAll("_", " ") ?? "unscored";
+  const topSegment = source.quality_segments[0];
+  const segmentLabel = topSegment
+    ? `${(topSegment.domain || topSegment.ticker || topSegment.horizon || "general").replaceAll("_", " ")} q${topSegment.quality_score.toFixed(2)}`
+    : "no segment score";
+  return (
+    <div className="mt-4 flex flex-wrap gap-2">
+      <StatusPill>{source.evidence_count} evidence items</StatusPill>
+      <StatusPill tone={source.trust_profile?.factual_reliability === "high" ? "good" : "neutral"}>
+        reliability {reliabilityLabel(source.trust_profile)}
+      </StatusPill>
+      <StatusPill tone={source.value_profile?.portfolio_relevance_value === "high" ? "good" : "neutral"}>
+        relevance {relevance}
+      </StatusPill>
+      <StatusPill tone="info">{segmentLabel}</StatusPill>
+      {source.claim_queue.total > 0 ? (
+        <StatusPill
+          tone={source.claim_queue.deferred > 0 ? "info" : "neutral"}
+          title="Older source claims are revisited against later evidence; deferred claims are waiting for their next eligible review time."
+        >
+          {source.claim_queue.assessed}/{source.claim_queue.total} claims assessed
+        </StatusPill>
+      ) : null}
+    </div>
+  );
+}
+
+function SourceMetric({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="rounded-lg border border-slate-100 bg-white/70 px-3 py-3 dark:border-slate-800 dark:bg-slate-950/60">
+      <div className="text-xs font-bold text-muted">{title}</div>
+      <div className="mt-2 space-y-1 text-sm text-muted">{children}</div>
+    </div>
+  );
+}
+
+function SubjectAliasPanel({
+  aliases,
+  onApprove,
+  onRemove,
+}: {
+  aliases: SubjectAliasRecord[];
+  onApprove: (aliasId: string) => Promise<void>;
+  onRemove: (aliasId: string) => Promise<void>;
+}) {
+  const visibleAliases = aliases.slice(0, 16);
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h2 className="text-sm font-bold text-muted">Subject aliases</h2>
+          <p className="mt-1 text-sm text-muted">
+            Inspect the shorthand, synonyms, and pattern labels Prophet uses when resolving context.
+          </p>
+        </div>
+        {aliases.length > visibleAliases.length ? (
+          <p className="text-xs text-muted">
+            Showing {visibleAliases.length} of {aliases.length}
+          </p>
+        ) : null}
+      </div>
+      {visibleAliases.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-line bg-panel p-5 text-sm text-muted">
+          No subject aliases recorded yet.
+        </div>
+      ) : (
+        <div className="grid gap-3 2xl:grid-cols-2">
+          {visibleAliases.map((alias) => (
+            <article key={alias.id} className="rounded-lg border border-line bg-panel p-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-semibold tracking-tight">{alias.alias}</h3>
+                    <StatusPill tone={alias.source === "user_approved" ? "good" : alias.source === "system" || alias.source.startsWith("seed") ? "info" : "neutral"}>
+                      {alias.source.replaceAll("_", " ")}
+                    </StatusPill>
+                    <StatusPill>{Math.round(alias.confidence * 100)}% sure it means this</StatusPill>
+                  </div>
+                  <p className="mt-2 text-sm text-foreground">
+                    {alias.subject_name}
+                  </p>
+                  <p className="mt-1 text-xs text-muted">
+                    {alias.subject_type.replaceAll("_", " ")} · updated {formatDate(alias.updated_at)}
+                  </p>
+                </div>
+                {alias.linked_symbols.length > 0 ? (
+                  <div className="flex shrink-0 flex-wrap gap-1.5 sm:justify-end">
+                    {alias.linked_symbols.slice(0, 4).map((symbol) => (
+                      <StatusPill key={`${alias.id}-${symbol}`} tone="good">{symbol}</StatusPill>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void onApprove(alias.id)}
+                  disabled={alias.source === "user_approved"}
+                  className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 px-3 py-2 text-sm text-emerald-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950/30"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  {alias.source === "user_approved" ? "Approved" : "Approve"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onRemove(alias.id)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-sm text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/30"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Remove
+                </button>
+              </div>
+              {alias.reason ? (
+                <p className="mt-3 line-clamp-2 text-sm text-muted">{alias.reason}</p>
+              ) : null}
+              {alias.normalized_alias !== alias.alias.toLowerCase() ? (
+                <p className="mt-3 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 font-mono text-xs text-muted dark:border-slate-800 dark:bg-slate-900">
+                  {alias.normalized_alias}
+                </p>
+              ) : null}
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RecentEvidence({
+  evidence,
+  feedbackNotes,
+  setFeedbackNotes,
+  onFlag,
+}: {
+  evidence: SourceEvidenceSummary[];
+  feedbackNotes: Record<string, string>;
+  setFeedbackNotes: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  onFlag: (evidenceId: string, rating: "useful" | "not_useful") => Promise<void>;
+}) {
+  return (
+    <section className="space-y-3">
+      <div>
+        <h2 className="text-sm font-semibold">Rate what Prophet used</h2>
+        <p className="mt-1 text-sm text-muted">
+          Recent documents Prophet took facts or claims from. Mark what helped and what wasted attention; each mark stays with the document and its source.
+        </p>
+      </div>
+      <div className="space-y-2">
+        {evidence.length === 0 ? <p className="text-sm text-muted">Prophet has not taken anything from a new document yet.</p> : null}
+        {evidence.slice(0, 12).map((item) => {
+          const origin = normalizeSourceOrigin(item);
+          return (
+          <div key={item.id} className="rounded-lg border border-line bg-panel p-4">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="truncate font-medium">{item.title || "Untitled evidence"}</p>
+                  <StatusPill>{item.source_name}</StatusPill>
+                  <OriginPill kind={origin.origin_kind}>{origin.origin_label}</OriginPill>
+                  {item.user_feedback?.rating ? (
+                    <StatusPill tone={item.user_feedback.rating === "useful" ? "good" : "bad"}>
+                      {item.user_feedback.rating === "useful" ? "useful" : "not useful"}
+                    </StatusPill>
+                  ) : null}
+                  {item.user_feedback?.lesson_title ? (
+                    <StatusPill tone="info">saved as lesson</StatusPill>
+                  ) : null}
+                  {item.processing ? (
+                    <StatusPill
+                      tone={processingTone(item.processing.overall_status)}
+                      title={item.processing.next_action || undefined}
+                    >
+                      {item.processing.overall_status.replaceAll("_", " ")}
+                    </StatusPill>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-xs text-muted">
+                  {item.source_item_type.replaceAll("_", " ")} · {formatDate(item.created_at)}
+                </p>
+                {origin.origin_detail ? (
+                  <p className="mt-1 line-clamp-2 text-xs text-muted">
+                    {origin.origin_detail}
+                  </p>
+                ) : null}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Link
+                  href={`/sources/evidence/${item.id}`}
+                  className="workspace-control h-9 w-9 px-0"
+                  title="Open evidence receipt"
+                >
+                  <ExternalLink className="h-4 w-4" />
+                  <span className="sr-only">Open evidence receipt</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => void onFlag(item.id, "useful")}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950/30"
+                  title="Mark useful"
+                >
+                  <ThumbsUp className="h-4 w-4" />
+                  <span className="sr-only">Mark useful</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onFlag(item.id, "not_useful")}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/30"
+                  title="Mark not useful"
+                >
+                  <ThumbsDown className="h-4 w-4" />
+                  <span className="sr-only">Mark not useful</span>
+                </button>
+              </div>
+            </div>
+            <input
+              value={feedbackNotes[item.id] ?? ""}
+              onChange={(event) =>
+                setFeedbackNotes((current) => ({ ...current, [item.id]: event.target.value }))
+              }
+              placeholder="Optional feedback note"
+              className="mt-3 w-full rounded-lg border border-line bg-slate-50 px-3 py-2 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 dark:bg-slate-900"
+            />
+          </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function AddSourcePanel({
+  form,
+  setForm,
+  saving,
+  onSubmit,
+}: {
+  form: { name: string; source_type: string; url: string; description: string; is_trusted: boolean };
+  setForm: React.Dispatch<React.SetStateAction<{ name: string; source_type: string; url: string; description: string; is_trusted: boolean }>>;
+  saving: boolean;
+  onSubmit: (e: React.FormEvent) => Promise<void>;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="rounded-lg border border-line bg-panel p-4">
+      <h2 className="text-sm font-bold text-muted">Add trusted source</h2>
+      <div className="mt-4 space-y-3">
+        <select value={form.source_type} onChange={(e) => setForm((current) => ({ ...current, source_type: e.target.value }))} className={inputClass}>
+          <option value="analyst">Analyst / investor</option>
+          <option value="official">Official source</option>
+          <option value="news">News</option>
+          <option value="web_research">Web research</option>
+          <option value="email">Email</option>
+          <option value="filing">Filing / regulatory disclosure</option>
+          <option value="ownership_tracker">Ownership / insider tracker</option>
+          <option value="youtube">YouTube</option>
+          <option value="x_account">X Account</option>
+        </select>
+        <input value={form.name} onChange={(e) => setForm((current) => ({ ...current, name: e.target.value }))} placeholder="Source name" className={inputClass} />
+        <input value={form.url} onChange={(e) => setForm((current) => ({ ...current, url: e.target.value }))} placeholder="Optional URL" className={inputClass} />
+        <textarea value={form.description} onChange={(e) => setForm((current) => ({ ...current, description: e.target.value }))} rows={3} placeholder="Why this source matters" className={inputClass} />
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={form.is_trusted} onChange={(e) => setForm((current) => ({ ...current, is_trusted: e.target.checked }))} />
+          Trust immediately
+        </label>
+        <button disabled={saving || !form.name.trim()} className="workspace-primary w-full">
+          {saving ? "Saving..." : "Create source"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function MediaCapabilityPanel({
+  mediaUrl,
+  mediaTitle,
+  mediaSourceId,
+  mediaJob,
+  channelSources,
+  channelSourceId,
+  channelPreview,
+  channelLoading,
+  readingStatus,
+  onMediaUrlChange,
+  onMediaTitleChange,
+  onMediaSourceChange,
+  onChannelSourceChange,
+  onLoadChannel,
+  onIngestChannelVideo,
+  onSubmit,
+  onCancel,
+  onManualTranscript,
+}: {
+  mediaUrl: string;
+  mediaTitle: string;
+  mediaSourceId: string;
+  mediaJob: MediaIngestionJob | null;
+  channelSources: SourceRecord[];
+  channelSourceId: string;
+  channelPreview: YouTubeChannelPreview | null;
+  channelLoading: boolean;
+  readingStatus: React.ReactNode;
+  onMediaUrlChange: (value: string) => void;
+  onMediaTitleChange: (value: string) => void;
+  onMediaSourceChange: (value: string) => void;
+  onChannelSourceChange: (value: string) => void;
+  onLoadChannel: () => void;
+  onIngestChannelVideo: (video: YouTubeChannelVideo) => void;
+  onSubmit: (event: React.FormEvent) => Promise<void>;
+  onCancel: () => void;
+  onManualTranscript: () => void;
+}) {
+  const jobActive = Boolean(mediaJob && ["queued", "running"].includes(mediaJob.status));
+  const latestEvent = mediaJob?.events[mediaJob.events.length - 1];
+  const investigationPasses = mediaJob?.result?.passes ?? [];
+  const completedPassCount = investigationPasses.filter((item) => item.status === "completed").length;
+  const unresolvedPassCount = investigationPasses.filter((item) => ["blocked", "failed"].includes(item.status)).length;
+  return (
+    <section className="rounded-lg border border-line bg-panel p-4">
+      <div className="flex items-center gap-2">
+        <Video className="h-4 w-4 text-muted" />
+        <h2 className="text-sm font-bold text-foreground">Videos</h2>
+        <HintMarker label="How videos are read">
+          <p>
+            Prophet reads a video’s captions first. It transcribes the audio only when the captions leave out something important, and says when it could not read what was on screen.
+          </p>
+        </HintMarker>
+      </div>
+      <p className="mt-1 text-sm text-muted">Add a YouTube video, or check a channel you follow for new uploads.</p>
+
+      <form onSubmit={onSubmit} className="mt-4 space-y-2">
+        <label className="block text-xs font-semibold text-foreground" htmlFor="youtube-video-url">
+          YouTube link
+        </label>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            id="youtube-video-url"
+            type="url"
+            required
+            value={mediaUrl}
+            onChange={(event) => onMediaUrlChange(event.target.value)}
+            placeholder="https://www.youtube.com/watch?v=..."
+            className={`${inputClass} min-w-0 flex-1`}
+          />
+          <button
+            disabled={!mediaUrl.trim() || jobActive}
+            className="workspace-primary shrink-0"
+          >
+            {jobActive ? "Reading the video…" : "Add video"}
+          </button>
+          {jobActive ? (
+            <button type="button" onClick={onCancel} className="workspace-control min-h-10">
+              Cancel
+            </button>
+          ) : null}
+        </div>
+        <details className="text-sm">
+          <summary className="cursor-pointer text-xs font-medium text-muted">Options</summary>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <input
+              value={mediaTitle}
+              onChange={(event) => onMediaTitleChange(event.target.value)}
+              placeholder="Title (optional)"
+              aria-label="Title (optional)"
+              className={inputClass}
+            />
+            {channelSources.length > 0 ? (
+              <select
+                value={mediaSourceId}
+                onChange={(event) => onMediaSourceChange(event.target.value)}
+                className={inputClass}
+                aria-label="Channel this video belongs to"
+              >
+                <option value="">Not from a followed channel</option>
+                {channelSources.map((source) => (
+                  <option key={source.id} value={source.id}>{source.name}</option>
+                ))}
+              </select>
+            ) : null}
+          </div>
+        </details>
+        {mediaJob ? (
+          <div className="flex items-start justify-between gap-3 rounded-lg border border-line bg-panel-muted px-3 py-2 text-xs" role="status">
+            <div className="min-w-0">
+              <p className="font-medium text-foreground">{latestEvent?.message || "Waiting to read the video."}</p>
+              {mediaJob.result?.ok ? (
+                <div className="mt-1 space-y-1">
+                  <p className="text-positive">
+                    {mediaJob.result.already_ingested
+                      ? "This video was already added."
+                      : `Read ${mediaJob.result.transcript_length?.toLocaleString() ?? 0} characters of transcript.`}
+                  </p>
+                  {investigationPasses.length > 0 ? (
+                    <p className="text-muted">
+                      {completedPassCount} extra {completedPassCount === 1 ? "pass" : "passes"} over the video
+                      {unresolvedPassCount > 0 ? `; ${unresolvedPassCount} could not run` : ""}.
+                    </p>
+                  ) : null}
+                  {mediaJob.result.processing?.next_action ? (
+                    <p className="text-muted">{mediaJob.result.processing.next_action}</p>
+                  ) : null}
+                </div>
+              ) : mediaJob.result?.error ? (
+                <p className="mt-1 text-negative">{mediaJob.result.error}</p>
+              ) : null}
+            </div>
+            <StatusPill tone={mediaJob.result?.ok ? "good" : mediaJob.result?.ok === false || mediaJob.status === "error" ? "bad" : "info"}>
+              {mediaJob.status}
+            </StatusPill>
+          </div>
+        ) : null}
+      </form>
+
+      <div className="mt-5 border-t border-line pt-4">
+        <h3 className="text-xs font-semibold text-foreground">Channels you follow</h3>
+        {channelSources.length === 0 ? (
+          <p className="mt-1 text-sm text-muted">
+            None yet. Add a YouTube channel as a source above, and Prophet checks it for new uploads.
+          </p>
+        ) : (
+          <>
+            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+              <select
+                value={channelSourceId}
+                onChange={(event) => onChannelSourceChange(event.target.value)}
+                className={`${inputClass} min-w-0 flex-1`}
+                aria-label="Channel"
+              >
+                {channelSources.map((source) => (
+                  <option key={source.id} value={source.id}>{source.name}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={onLoadChannel}
+                disabled={!channelSourceId || channelLoading || jobActive}
+                className="workspace-control inline-flex min-h-10 items-center justify-center gap-2"
+              >
+                <RotateCcw className={`h-4 w-4 ${channelLoading ? "animate-spin" : ""}`} />
+                {channelLoading ? "Checking…" : "Show recent videos"}
+              </button>
+            </div>
+            {channelPreview ? (
+              <div className="mt-3 space-y-2">
+                <p className="text-xs text-muted">
+                  {channelPreview.channel_name || channelPreview.source_name} · {channelPreview.videos.length} recent uploads
+                </p>
+                {channelPreview.videos.length === 0 ? (
+                  <p className="text-sm text-muted">No recent public videos were returned for this channel.</p>
+                ) : channelPreview.videos.map((video) => (
+                  <div key={video.video_id} className="flex flex-col gap-2 rounded-lg border border-line px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <p className="line-clamp-2 text-sm font-medium text-foreground">{video.title}</p>
+                      <p className="mt-1 text-xs text-muted">
+                        {video.published_at ? formatDate(video.published_at) : "Publication date unavailable"}
+                        {video.duration_seconds ? ` · ${formatVideoDuration(video.duration_seconds)}` : ""}
+                        {video.view_count !== null && video.view_count !== undefined ? ` · ${video.view_count.toLocaleString()} views` : ""}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onIngestChannelVideo(video)}
+                      disabled={video.already_ingested || jobActive}
+                      className="workspace-control inline-flex min-h-9 shrink-0 items-center justify-center gap-2 disabled:opacity-60"
+                    >
+                      {video.already_ingested ? <CheckCircle2 className="h-4 w-4" /> : null}
+                      {video.already_ingested ? "Added" : "Add"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-2 text-xs text-muted">Prophet lists a channel’s videos without downloading them, and reads one only when you add it.</p>
+            )}
+          </>
+        )}
+      </div>
+
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+        <details className="min-w-0 flex-1 text-sm">
+          <summary className="cursor-pointer text-xs font-medium text-muted">What Prophet can read from videos</summary>
+          <div className="mt-2">{readingStatus}</div>
+        </details>
+        <button type="button" onClick={onManualTranscript} className="inline-flex items-center gap-1.5 text-xs font-medium text-action hover:underline">
+          <FileText className="h-3.5 w-3.5" />
+          Add a transcript by hand
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function VideoReadingStatus({ capabilities }: { capabilities: MediaIngestionCapabilityResponse | null }) {
+  if (!capabilities) return <p className="text-xs text-muted">Loading…</p>;
+  return (
+    <div className="space-y-2">
+      <ul className="divide-y divide-line">
+        {capabilities.capabilities.map((item) => (
+          <li key={item.key} className="py-2">
+            <p className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+              {item.label}
+              <span className={item.status === "available" ? "text-xs text-positive" : "text-xs text-muted"}>
+                {item.status === "available" ? "On" : "Off"}
+              </span>
+            </p>
+            <p className="mt-0.5 text-xs leading-5 text-muted">{item.detail}</p>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs leading-5 text-muted">{capabilities.current_best_path}</p>
+    </div>
+  );
+}
+
+function AddNotePanel({
+  sources,
+  form,
+  setForm,
+  saving,
+  onSubmit,
+  onCagrTest,
+}: {
+  sources: SourceRecord[];
+  form: NoteForm;
+  setForm: React.Dispatch<React.SetStateAction<NoteForm>>;
+  saving: boolean;
+  onSubmit: (e: React.FormEvent) => Promise<void>;
+  onCagrTest: () => void;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="rounded-lg border border-line bg-white p-4 dark:bg-slate-950">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-bold text-muted">Add note</h2>
+          <p className="mt-1 text-sm text-muted">Save tests, assumptions, or observations as evidence.</p>
+        </div>
+        <button type="button" onClick={onCagrTest} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-sky-200 text-sky-600 dark:border-sky-900 dark:text-sky-300" title="Prefill CAGR test note">
+          <BookmarkPlus className="h-4 w-4" />
+          <span className="sr-only">Prefill CAGR test note</span>
+        </button>
+      </div>
+      <div className="mt-4 space-y-3">
+        <input value={form.title} onChange={(e) => setForm((current) => ({ ...current, title: e.target.value }))} placeholder="25.9% CAGR test" className={inputClass} />
+        <select value={form.noteType} onChange={(e) => setForm((current) => ({ ...current, noteType: e.target.value as NoteType }))} className={inputClass}>
+          {noteTypeOptions.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <select value={form.sourceId} onChange={(e) => setForm((current) => ({ ...current, sourceId: e.target.value }))} className={inputClass}>
+          <option value="">Manual Research Inbox</option>
+          {sources.map((source) => (
+            <option key={source.id} value={source.id}>
+              {source.name}
+            </option>
+          ))}
+        </select>
+        <input
+          value={form.url}
+          onChange={(e) => setForm((current) => ({ ...current, url: e.target.value }))}
+          placeholder="Optional video or source URL"
+          className={inputClass}
+        />
+        <textarea value={form.content} onChange={(e) => setForm((current) => ({ ...current, content: e.target.value }))} rows={5} placeholder="Write the note, test, assumption, or calculation..." className={inputClass} />
+        <button disabled={saving || !form.content.trim()} className="workspace-primary w-full">
+          {saving ? "Saving..." : "Save note"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function FlaggedPanel({ feedback, onClear }: { feedback: SourceFeedbackRecord[]; onClear: (evidenceId: string) => Promise<void> }) {
+  const [expanded, setExpanded] = useState(false);
+  const previewCount = 8;
+  const visible = expanded ? feedback : feedback.slice(0, previewCount);
+  return (
+    <section className="rounded-lg border border-line bg-panel p-4">
+      <h2 className="text-sm font-bold text-muted">Evidence flags</h2>
+      <p className="mt-1 text-xs text-muted">Clearing a flag removes your feedback. The evidence record stays available.</p>
+      <div id="source-feedback-records" className="mt-3 space-y-2">
+        {feedback.length === 0 ? (
+          <p className="text-sm text-muted">No useful/noisy flags yet.</p>
+        ) : (
+          visible.map((item) => {
+            const origin = normalizeSourceOrigin(item);
+            return (
+            <div key={item.evidence_id} className="rounded-lg border border-slate-100 px-3 py-3 text-sm dark:border-slate-800">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <Link className="block truncate font-medium text-action hover:underline" href={`/sources/evidence/${item.evidence_id}`}>{item.title || "Untitled evidence"}</Link>
+                  <p className="mt-1 text-xs text-muted">{item.source_name} · {origin.origin_label} · {formatDate(item.flagged_at || item.created_at)}</p>
+                </div>
+                <StatusPill tone={item.rating === "useful" ? "good" : "bad"}>
+                  {item.rating === "useful" ? "useful" : "not useful"}
+                </StatusPill>
+              </div>
+              {item.note ? <p className="mt-2 text-muted">{item.note}</p> : null}
+              {item.lesson_title ? (
+                <p className="mt-2 rounded-lg bg-panel-muted px-2.5 py-2 text-xs text-muted">
+                  Preference lesson: {item.lesson_title}
+                </p>
+              ) : null}
+              <button type="button" aria-label={`Clear flag for ${item.title || "untitled evidence"}`} onClick={() => void onClear(item.evidence_id)} className="mt-2 inline-flex items-center gap-1 text-xs text-muted hover:text-slate-800 dark:hover:text-slate-200">
+                <RotateCcw className="h-3.5 w-3.5" />
+                Clear flag
+              </button>
+            </div>
+            );
+          })
+        )}
+      </div>
+      {feedback.length > previewCount ? (
+        <button type="button" aria-expanded={expanded} aria-controls="source-feedback-records" className="workspace-control mt-3" onClick={() => setExpanded((current) => !current)}>
+          {expanded ? "Show fewer" : `Show ${feedback.length - previewCount} more`}
+        </button>
+      ) : null}
+    </section>
+  );
+}
+
+function NotesPanel({ notes }: { notes: SourceEvidenceSummary[] }) {
+  return (
+    <section className="rounded-lg border border-line bg-panel p-4">
+      <h2 className="text-sm font-bold text-muted">Recent notes</h2>
+      <div className="mt-3 space-y-2">
+        {notes.length === 0 ? (
+          <p className="text-sm text-muted">No notes saved yet.</p>
+        ) : (
+          notes.slice(0, 6).map((note) => {
+            const origin = normalizeSourceOrigin(note);
+            return (
+            <div key={note.id} className="rounded-lg border border-slate-100 px-3 py-3 text-sm dark:border-slate-800">
+              <p className="font-medium">{note.title || "Untitled note"}</p>
+              <p className="mt-1 text-xs text-muted">{note.source_name} · {origin.origin_label} · {formatDate(note.created_at)}</p>
+            </div>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+}
+
+function StatusPill({
+  children,
+  tone = "neutral",
+  title,
+}: {
+  children: React.ReactNode;
+  tone?: "neutral" | "good" | "bad" | "info" | "warning";
+  title?: string;
+}) {
+  const className =
+    tone === "good"
+      ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300"
+      : tone === "bad"
+      ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300"
+      : tone === "warning"
+      ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300"
+      : tone === "info"
+      ? "border-sky-200 bg-sky-50 text-action-strong dark:border-sky-900 dark:bg-sky-950/30"
+      : "border-line bg-slate-50 text-slate-600 dark:bg-slate-900 dark:text-slate-300";
+  return (
+    <span title={title} className={`inline-block rounded-none border px-2.5 py-1 text-xs font-semibold first-letter:uppercase ${className}`}>
+      {children}
+    </span>
+  );
+}
+
+
+function OriginPill({ children }: { children: React.ReactNode; kind?: string | null }) {
+  // Origin is a category, not a status: neutral style, the text says which (Fluent 2:
+  // semantic colors carry meaning, never decoration).
+  return <span className="border border-line px-2 py-0.5 text-xs text-muted">{children}</span>;
+}
+
+function formatDate(value?: string | null) {
+  if (!value) return "unknown time";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "unknown time";
+  return formatWhen(date);
+}
+
+function formatVideoDuration(value: number) {
+  const totalSeconds = Math.max(0, Math.round(value));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return hours > 0
+    ? `${hours}:${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`
+    : `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function toIsoOrNull(value: string) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function compactRecord(record: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(record).filter(([, value]) => value !== null && value !== undefined && value !== "")
+  );
+}
+
+const inputClass =
+  "w-full rounded-lg border border-line-strong bg-white px-3 py-2.5 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 dark:bg-slate-900";
